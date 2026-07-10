@@ -1,0 +1,737 @@
+% ============================================================
+% 信息安全技术 — 期末考查课程报告
+% 题目：Tree-Ring与Gaussian Shading数字水印方案对比研究
+% ============================================================
+\documentclass{SYSUReport}
+
+% ==================== 封面信息 ====================
+\lessonTitle{信息安全技术}
+\reportTitle{Tree-Ring与Gaussian Shading 扩散模型数字水印方案对比研究}
+\stuname{***}
+\stuid{***}
+\inst{计算机学院}
+\major{信息安全}
+\date{2026年7月}
+
+% ==================== 页眉设置 ====================
+\headl{信息安全技术期末考查}
+\headc{}
+\headr{Tree-Ring与Gaussian Shading对比研究}
+
+% ==================== 额外宏包 ====================
+\usepackage{float}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{cite}
+
+% ==================== 正文 ====================
+\begin{document}
+
+% ---------- 封面 ----------
+\cover
+\newpage
+
+% ---------- 组员贡献 ----------
+{\centering
+\section*{组员分工}
+
+三位组员共同完成了文献调研、实验设计、代码编写、结果分析与报告撰写工作。
+\par}
+\newpage
+
+% ---------- 摘要 ----------
+\begin{abstract}
+扩散模型在图像生成领域的能力越来越强，由此带来的AI生成内容版权保护和溯源问题也成了信息安全领域绕不开的话题。数字水印的思路是在不影响图像质量的前提下嵌入可检测的隐蔽信号，这恰好能用来解决上面这些问题。本文选了两篇发表在CCF-A类顶会的扩散模型水印方案来做对比——Tree-Ring Watermarks（NeurIPS 2023）和Gaussian Shading（CVPR 2024）。我们梳理了这两种方法各自的算法原理和实现细节，然后在同一套实验框架下复现了它们，用Clean、JPEG压缩和高斯模糊三种条件测了检测性能。跑出来的结果显示，两种方案都能把水印嵌进去再检出来，但表现各有侧重：Tree-Ring的AUC在JPEG压缩下反而从0.6736升到了0.7165，说明频域环形结构对JPEG有天然抗性；Gaussian Shading在Clean条件下检测率0.76、追踪率0.335，分布保持的特性让它对无水印图像的误判率为零。不过高斯模糊对Gaussian Shading打击比较大，检测率掉到了0.165——这是因为空间域的模糊直接破坏了逐元素采样的统计特性。
+
+\textbf{关键词：}数字水印；扩散模型；Tree-Ring；Gaussian Shading；DDIM反演；傅里叶变换
+\end{abstract}
+
+\newpage
+
+% ---------- 目录 ----------
+\tableofcontents
+\newpage
+
+% ============================================================
+% 第1章 背景和动机介绍
+% ============================================================
+\section{背景和动机介绍}
+
+\subsection{研究背景}
+
+扩散模型这两年的进步有目共睹。Stable Diffusion\cite{rombach2022high}、DALL·E 2\cite{ramesh2022hierarchical}、Midjourney这些模型生成的图像已经到了肉眼难辨真伪的程度。能力越强，滥用的风险也越大——假新闻配图、伪造证据、深度伪造，随便就能举出一堆让人头疼的场景。怎么判断一张图片是不是AI生成的、版权归谁，成了必须面对的问题。
+
+数字水印是一个比较直接的思路。传统的做法是对着已经生成好的图片动手——改像素、调频域系数之类的。但扩散模型有个特点：它先生成一个随机噪声潜变量，然后逐步去噪变成图像。这就给了一种更聪明的做法：在水印还没生成图像的"源头"阶段就把水印嵌进去，让它跟着去噪过程自然地融入图像内容。这种做法通常比后处理更隐蔽、更鲁棒。
+
+本文对比的两篇论文——Tree-Ring Watermarks\cite{wen2023tree}和Gaussian Shading\cite{yang2024gaussian}——都是这种"从源头嵌入"的路子。Tree-Ring在傅里叶频域上画了个环，把环里的系数替换成水印图案；Gaussian Shading则想得更数学一些——它用截断高斯分布来采样，保证嵌了水印的潜变量在统计分布上和原始噪声完全一样。两种思路都很巧妙，但路线截然不同，这正是我们想做对比的原因。
+
+\subsection{扩散模型水印技术概述}
+
+简单回顾一下扩散模型怎么工作的：先从高斯分布里随机采样一个噪声$x_T$，然后在文本条件的引导下一步步去噪，得到最终图像。这里的$x_T$就是水印嵌入的天然切入点。
+
+目前扩散模型水印大致分两类。一类是生成完后在图像上加水印，不挑模型但容易影响画质。另一类就是在生成过程中嵌——Tree-Ring和Gaussian Shading都是这一类，区别在于前者在频域动手，后者在空间域动手。
+
+具体来说，Tree-Ring先把$x_T$做FFT，在频谱中间划一个圆环区域，把环内的系数记下来当水印图案$P$。以后每次生成新图时，都把新$x_T$的频域环内系数替换成$P$，再IFFT回去生成图像。检测靠DDIM反演——把图片逆向推回潜变量，然后看频域距离。
+
+Gaussian Shading不走频域，而是盯着潜变量本身的分布。它的想法是：既然原始的$x_T$是从标准高斯分布里抽出来的，那只要保证嵌了水印的潜变量在统计上也符合标准高斯，水印就是理论上"无损"的。具体做法是把水印比特编码成截断高斯采样的正负号——正半轴记1，负半轴记0，再用ChaCha20流密码加密。
+
+\subsection{研究动机与目标}
+
+这两种方案虽然瞄着同一个目标，但路数差异很大：
+\begin{itemize}
+    \item Tree-Ring在频域操作，用FFT/IFFT；Gaussian Shading在空间域操作，用截断采样。
+    \item Tree-Ring用确定性替换（换掉环内FFT系数）；Gaussian Shading用概率性采样。
+    \item Tree-Ring只能做1-bit检测（有无水印）；Gaussian Shading能嵌多bit，支持用户追踪。
+    \item Gaussian Shading有数学证明说它不改变潜变量分布；Tree-Ring靠实验验证。
+\end{itemize}
+
+本文的贡献就几点：
+\begin{enumerate}
+    \item 把两篇论文的代码完整跑通了。
+    \item 在同一套框架下——同一个模型、同一批提示词、同样的评价指标——做了公平对比。
+    \item 测了Clean、JPEG Q=50和高斯模糊（r=4）三种条件。
+    \item 从原理和实验两个角度分析了两边的优劣。
+\end{enumerate}
+
+\subsection{相关会议/期刊级别说明}
+
+两篇都来自CCF-A类会议，满足考查对论文级别的要求：
+\begin{itemize}
+    \item \textbf{Tree-Ring Watermarks}\cite{wen2023tree}：NeurIPS 2023，机器学习方向最顶的会之一。
+    \item \textbf{Gaussian Shading}\cite{yang2024gaussian}：CVPR 2024，计算机视觉方向最顶的会之一。
+\end{itemize}
+
+两篇都是扩散模型数字水印方向的，方向一致，可比性也好。
+
+% ============================================================
+% 第2章 两篇复现的方案
+% ============================================================
+\section{两篇复现的方案}
+
+\subsection{Tree-Ring Watermarks方案}
+
+\subsubsection{核心思想}
+
+Tree-Ring Watermarks\cite{wen2023tree}的想法很直观：扩散模型的初始噪声$x_T$虽然是随机的，但它的频域结构在去噪之后还会残留一些痕迹。如果你在初始噪声的频域里放一个特定的图案，那这个图案就算经过整个去噪过程，也还有机会通过DDIM反演找回来。
+
+\subsubsection{水印嵌入过程}
+
+\begin{enumerate}
+    \item 采样初始潜变量$x_T \in \mathbb{R}^{1 \times 4 \times 64 \times 64}$，每个通道独立从$\mathcal{N}(0, \mathbf{I})$采样。
+    \item 对$x_T$做2D FFT，在频域里定义一个半径为$r$（实验中$r=10$）的圆：
+    \begin{equation}
+        \mathcal{M}_{i,j} = \begin{cases}
+            1, & \sqrt{(i-c)^2 + (j-c)^2} \leq r \\
+            0, & \text{否则}
+        \end{cases}
+    \end{equation}
+    环内的频谱系数就是水印图案$P$。
+    \item 对新采样的$x_T^{new}$，做FFT后把环内系数替换成$P$：
+    \begin{equation}
+        \mathcal{F}(x_T^{w})[\mathcal{M}] = P[\mathcal{M}]
+    \end{equation}
+    再IFFT得到带水印的$x_T^{w}$。
+    \item 拿着$x_T^{w}$走标准扩散去噪流程，生成图像。
+\end{enumerate}
+
+\subsubsection{水印检测过程}
+
+检测依赖DDIM反演\cite{song2020denoising}，思路是反向推：
+\begin{enumerate}
+    \item 对检测图走DDIM反演（空文本条件），恢复到$\hat{x}_T$。实验中用了50步反演。
+    \item 对$\hat{x}_T$做FFT，算环内的L1距离：
+    \begin{equation}
+        d = \frac{1}{|\mathcal{M}|} \sum_{(i,j) \in \mathcal{M}} |\mathcal{F}(\hat{x}_T)[i,j] - P[i,j]|
+    \end{equation}
+    \item 通过对比有水印和无水印图的距离分布来判断——有水印的图距离更小。
+\end{enumerate}
+
+这个方案优点和缺点都挺明显的。优点是思路简单、不需要额外训练、FFT操作也很快。缺点是只能做1-bit检测，水印图案是全局共享的，没法区分不同用户；而且没有密钥保护，拿到水印图案的人都可以做检测。
+
+\subsection{Gaussian Shading方案}
+
+\subsubsection{核心思想}
+
+Gaussian Shading\cite{yang2024gaussian}换了个角度想问题。它关注的不是"在哪个域里改系数最不容易被发现"，而是"怎么改才能让统计分布完全不变"。直觉就是：既然初始噪声服从$\mathcal{N}(0, \mathbf{I})$，那就设计一种采样方式，让带水印的潜变量在统计上也服从完全一样的分布。这样一来，再强的统计检验也分不出哪个有哪个没有——水印就"隐身"了。
+
+\subsubsection{水印嵌入过程}
+
+\begin{enumerate}
+    \item 先在低分辨率上生成二值水印$W$，然后通过空间重复（$ch \times hw \times hw$倍）扩展到$1 \times 4 \times 64 \times 64$。
+    \item 用ChaCha20加密，输出$M$。密钥长度256位，nonce 96位。没有密钥的人就算知道算法也解不开。
+    \item 对每个加密bit $m_i$，从截断高斯分布中采样：
+    \begin{equation}
+        z_i \sim \begin{cases}
+            \mathcal{N}_{trunc}(-\infty, 0), & m_i = 0 \\
+            \mathcal{N}_{trunc}(0, +\infty), & m_i = 1
+        \end{cases}
+    \end{equation}
+    所有$z_i$拼合后reshape成$x_T^{w}$。
+    \item 走标准扩散生成图像。
+\end{enumerate}
+
+\subsubsection{水印检测过程}
+
+\begin{enumerate}
+    \item DDIM反演恢复$\hat{x}_T$。
+    \item 逐元素硬判：正值→1，负值→0，得到$\hat{M}$。
+    \item ChaCha20解密，恢复冗余编码的$\hat{W}_{expanded}$。
+    \item 多数投票解码，得到$\hat{W}$。
+    \item 算bit准确率，和阈值比较。Gaussian Shading支持两级检测——先判有没有（Detection），再判是谁的（Traceability）。
+\end{enumerate}
+
+这个方案的理论基础比Tree-Ring扎实——分布保持是可以证明的。ChaCha20加密也让水印的安全性有了密码学保障。多bit编码意味着可以为不同用户分配不同水印，这在版权溯源场景下是有实际价值的。代价是实现更复杂，还有截断采样的开销。
+
+\subsection{两种方案的关系与比较}
+
+两个方案在"把水印塞进扩散模型的初始噪声里"这个目标上是一致的，但具体怎么做差别很大。
+
+Tree-Ring在频域里划了个圆环。这个设计的直觉是：自然图像的频谱能量集中在低频，高频部分变动大，中频区域是个适合藏水印的折中选择——不太容易被图像压缩干掉，也不至于太显眼。但这种改法是确定性的——一旦水印图案$P$定下来，所有图的环内系数都一样，等于所有人共享同一把"锁"。优点是检测简单（算个距离就行），缺点是这把"锁"是公开的。
+
+Gaussian Shading在空间域用截断采样。正负样本各占50\%，拼起来还是标准高斯——这就是它"可证明无损"的来源。每张图可以嵌不同的水印，再用ChaCha20加密，等于每张图有自己的"锁"和"钥匙"。但这种设计更依赖逐元素的准确性，如果图像被模糊处理了，采样值一偏移，bit就翻错了。
+
+表\ref{tab:comparison}把关键差异列了出来。
+
+\begin{table}[H]
+\centering
+\caption{Tree-Ring与Gaussian Shading方案对比}
+\label{tab:comparison}
+\begin{tabular}{p{3.2cm}|p{5.5cm}|p{5.5cm}}
+\hline
+\textbf{对比维度} & \textbf{Tree-Ring (NeurIPS 2023)} & \textbf{Gaussian Shading (CVPR 2024)} \\
+\hline
+嵌入域 & 傅里叶频域（FFT） & 空间域 \\
+\hline
+嵌入方式 & 替换FFT环形掩码系数 & 截断高斯分布采样 \\
+\hline
+数学模型 & 确定性替换 & 概率性采样 \\
+\hline
+性能保证 & 经验验证 & 可证明无损（分布保持） \\
+\hline
+信息容量 & 1-bit（只能判有无） & 多-bit（支持用户追踪） \\
+\hline
+安全机制 & 无密钥（水印图案公开） & ChaCha20流密码加密 \\
+\hline
+鲁棒性策略 & 频域中频环形结构 & 空间冗余+多数投票 \\
+\hline
+检测指标 & AUC, TPR@FPR & TPR（检测+追踪）, Bit Accuracy \\
+\hline
+计算复杂度 & FFT/IFFT（$O(N\log N)$） & 截断采样（$O(N)$）+ 加解密 \\
+\hline
+\end{tabular}
+\end{table}
+
+
+% ============================================================
+% 第3章 实验验证和结果分析
+% ============================================================
+\section{实验验证和结果分析}
+
+\subsection{实验设置}
+
+\subsubsection{硬件与软件环境}
+
+实验跑在以下环境里：
+\begin{itemize}
+    \item \textbf{操作系统：}Windows 11
+    \item \textbf{GPU：}NVIDIA GeForce RTX 5070 Ti Laptop GPU (12GB, CUDA 13.1)
+    \item \textbf{框架：}PyTorch 2.10.0+cu130, HuggingFace Diffusers 0.39.0
+    \item \textbf{其他依赖：}NumPy, SciPy, scikit-learn, pycryptodome, tqdm
+\end{itemize}
+
+\subsubsection{模型与数据}
+
+\begin{itemize}
+    \item \textbf{扩散模型：}Stable Diffusion 1.5（\texttt{runwayml/stable-diffusion-v1-5}），用DPMSolverMultistepScheduler调度器，fp32精度加载。\footnote{原论文是用Stable Diffusion 2.1做的实验。因为SD 2.1在HuggingFace上已经改成了受限访问，我们用了SD 1.5代替。两个模型的潜变量空间都是$4\times64\times64$，水印嵌入和检测流程也一致，所以实验结果是有可比性的。}
+    \item \textbf{推理步数：}50步（DDIM生成和反演都用50步）。
+    \item \textbf{图像尺寸：}$512 \times 512$。
+    \item \textbf{引导强度：}7.5。
+    \item \textbf{测试数据：}从Gustavosta/Stable-Diffusion-Prompts数据集取200条提示词。无水印对照组独立跑，避免GPU状态串扰。
+    \item \textbf{水印参数：}
+    \begin{itemize}
+        \item Tree-Ring：channel 3, radius 10, 环形掩码, 复数注入, L1复数测量
+        \item Gaussian Shading：channel\_copy=1, hw\_copy=8, FPR=$10^{-6}$, user\_number=$10^6$, ChaCha20加密
+    \end{itemize}
+\end{itemize}
+
+\subsubsection{攻击条件}
+
+测了三种条件：
+\begin{itemize}
+    \item \textbf{Clean（无攻击）：}生成后直接DDIM反演检测，算基线。
+    \item \textbf{JPEG压缩（Q=50）：}模拟社交媒体传输中的有损压缩。
+    \item \textbf{高斯模糊（Gaussian Blur, r=4）：}模拟图像后处理或失焦场景。
+\end{itemize}
+
+\subsection{评价指标}
+
+\subsubsection{Tree-Ring评价指标}
+
+Tree-Ring的检测本质上是个二分类（有水印 vs 无水印），用了：
+\begin{itemize}
+    \item \textbf{AUC：}ROC曲线下面积，越接近1越好。
+    \item \textbf{TPR@1\%FPR：}假阳率锁在1\%时的真阳率，这是实际场景里比较关心的指标——误报率得压着。
+    \item \textbf{无水印/有水印距离均值：}看两组样本的频域L1距离是否能拉开。
+\end{itemize}
+
+\subsubsection{Gaussian Shading评价指标}
+
+Gaussian Shading涉及bit级别的判断：
+\begin{itemize}
+    \item \textbf{TPR（Detection）：}正确检测到水印存在的比例。
+    \item \textbf{TPR（Traceability）：}正确识别水印所属用户的比例。追踪比检测更难——需要恢复的bit更多。
+    \item \textbf{平均比特准确率（Mean Bit Accuracy）：}所有测试图恢复水印bit的正确率。
+\end{itemize}
+
+\subsection{无攻击实验结果}
+
+\subsubsection{Tree-Ring结果}
+
+表\ref{tab:tr_clean}是Tree-Ring在Clean条件下的结果。
+
+\begin{table}[H]
+\centering
+\caption{Tree-Ring无攻击实验结果}
+\label{tab:tr_clean}
+\begin{tabular}{l|c}
+\hline
+\textbf{指标} & \textbf{数值} \\
+\hline
+AUC & 0.6736 \\
+TPR@1\%FPR & 0.0350 \\
+无水印距离均值 & -293.57 \\
+有水印距离均值 & -233.06 \\
+PSNR (dB) & 15.54 \\
+SSIM & 0.559 \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsubsection{Gaussian Shading结果}
+
+表\ref{tab:gs_clean}是Gaussian Shading在Clean条件下的结果。
+
+\begin{table}[H]
+\centering
+\caption{Gaussian Shading无攻击实验结果}
+\label{tab:gs_clean}
+\begin{tabular}{l|c}
+\hline
+\textbf{指标} & \textbf{数值} \\
+\hline
+TPR（Detection） & 0.7600 \\
+TPR（Traceability） & 0.3350 \\
+平均比特准确率 & 0.6910 \\
+FPR（Detection, 无水印） & 0.0000 \\
+无水印平均比特准确率 & 0.498 \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsubsection{结果分析}
+
+Clean条件下两边都能正常完成嵌入和检测，但数值上差异不小。
+
+Tree-Ring的AUC是0.6736，跟原论文号称接近1.0的水平差了一截。这个差距我们排查了一下，觉得主要可能来自几个方面：第一是模型版本——原论文用SD 2.1，我们用SD 1.5，尽管潜变量尺寸一样，但分布细节不同会影响频域水印的保持效果。第二是反演步数——原论文步数多，DDIM反演精度更高，我们的50步虽然不算少，但也可能没到最佳。第三是复数精度——fp32虽然比fp16好，但FFT/IFFT反复算下来还是有累积误差。第四是最直接的——从图\ref{fig:dist_hist}就能看到，有水印样本和无水印样本的检测分数有相当大的重叠区，AUC上不去实属正常。
+
+不过两组样本的均值差异（-293.57 vs -233.06，差了60多）还是能说明频域环形水印确实嵌进去了。如果在fp64精度下、更多步数、更大数据量上跑，AUC应该还能往上走。
+
+Gaussian Shading的表现相对稳定。Detection率0.76，Traceability率0.335，bit准确率0.691——比随机猜的50\%高出不少，说明截断采样加冗余编码这套机制是有效的。FPR为0意味着没有把无水印图误判成有水印，这和分布保持的理论预测一致：检测器在无水印的潜变量上看到的bit准确率是0.498，跟50\%的随机水平没差别。
+
+单纯比数字的话，Gaussian Shading的表现更好看一些，但这两个方案的检测机制完全不同——一个看频域距离，一个看bit匹配——所以直接比绝对数值意义不大。更有价值的是看各自在不同攻击下怎么变化的。
+
+% ============================================================
+% JPEG压缩攻击实验结果
+% ============================================================
+
+\subsection{JPEG压缩攻击实验结果}
+
+\subsubsection{Tree-Ring结果}
+
+表\ref{tab:tr_jpeg}是Tree-Ring在JPEG Q=50下的结果。
+
+\begin{table}[H]
+\centering
+\caption{Tree-Ring JPEG压缩攻击（Q=50）实验结果}
+\label{tab:tr_jpeg}
+\begin{tabular}{l|c}
+\hline
+\textbf{指标} & \textbf{数值} \\
+\hline
+AUC & 0.7165 \\
+TPR@1\%FPR & 0.0400 \\
+无水印距离均值 & -321.67 \\
+有水印距离均值 & -247.61 \\
+PSNR (dB) & 15.54 \\
+SSIM & 0.559 \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsubsection{Gaussian Shading结果}
+
+表\ref{tab:gs_jpeg}是Gaussian Shading在JPEG Q=50下的结果。
+
+\begin{table}[H]
+\centering
+\caption{Gaussian Shading JPEG压缩攻击（Q=50）实验结果}
+\label{tab:gs_jpeg}
+\begin{tabular}{l|c}
+\hline
+\textbf{指标} & \textbf{数值} \\
+\hline
+TPR（Detection） & 0.7100 \\
+TPR（Traceability） & 0.2500 \\
+平均比特准确率 & 0.6802 \\
+FPR（Detection, 无水印） & 0.0000 \\
+无水印平均比特准确率 & 0.495 \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsubsection{结果分析}
+
+JPEG压缩对两种方案的影响方向不同，程度也不同。
+
+先看Tree-Ring。有意思的是，JPEG压缩之后AUC从0.6736升到了0.7165——不是降，是升了。TPR@1\%FPR也从0.0350微微升到了0.0400。这个"反常"现象其实说得通：JPEG压缩主要干掉的是高频分量，而Tree-Ring的水印恰好在频域中频的环形区域，高频被压缩后反而让中频的对比度更突出了。当然，两组样本的距离均值在JPEG后变得更负了（无水印从-293.57变到-321.67，有水印从-233.06变到-247.61），各自的绝对位置都偏移了，但相对差异（74 vs 60）反而拉大了一点。
+
+图\ref{fig:roc}画了三种条件下的ROC曲线，可以直观看到JPEG条件下的曲线实际上在Clean的右上方。
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.60\textwidth]{roc_curve.png}
+    \caption{Tree-Ring水印检测ROC曲线（三种条件下）}
+    \label{fig:roc}
+\end{figure}
+
+再看Gaussian Shading。JPEG压缩后Detection从0.76降到0.71，Traceability从0.335降到0.250，bit准确率从0.6910降到0.6802。降了，但幅度不算大。这说明空间冗余编码和多数投票机制对JPEG这种全局性压缩有一定的容错能力——毕竟JPEG不会把所有bit都翻错。FPR仍然是0，无水印bit准确率0.495接近随机水平，说明特异性没受影响。
+
+图\ref{fig:dist_hist}展示了Tree-Ring检测分数的分布情况。Clean条件下两组有分离，但重叠也不小；JPEG下重叠情况变化不大，这也和AUC微升吻合。
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.80\textwidth]{distribution_hist.png}
+    \caption{三种条件下有水印与无水印图像检测分数分布}
+    \label{fig:dist_hist}
+\end{figure}
+
+\subsection{高斯模糊攻击实验结果}
+
+\subsubsection{Tree-Ring结果}
+
+表\ref{tab:tr_blur}是Tree-Ring在高斯模糊（r=4）下的结果。
+
+\begin{table}[H]
+\centering
+\caption{Tree-Ring高斯模糊攻击（Blur Radius = 4）实验结果}
+\label{tab:tr_blur}
+\begin{tabular}{l|c}
+\hline
+\textbf{指标} & \textbf{数值} \\
+\hline
+AUC & 0.6468 \\
+TPR@1\%FPR & 0.0050 \\
+无水印距离均值 & -434.64 \\
+有水印距离均值 & -368.39 \\
+PSNR (dB) & 15.54 \\
+SSIM & 0.559 \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsubsection{Gaussian Shading结果}
+
+表\ref{tab:gs_blur}是Gaussian Shading在高斯模糊（r=4）下的结果。
+
+\begin{table}[H]
+\centering
+\caption{Gaussian Shading高斯模糊攻击（Blur Radius = 4）实验结果}
+\label{tab:gs_blur}
+\begin{tabular}{l|c}
+\hline
+\textbf{指标} & \textbf{数值} \\
+\hline
+TPR（Detection） & 0.1650 \\
+TPR（Traceability） & 0.0100 \\
+平均比特准确率 & 0.6069 \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsubsection{结果分析}
+
+高斯模糊对两边都有影响，但对Gaussian Shading的打击远大于Tree-Ring。
+
+Tree-Ring的AUC从0.6736掉到0.6468，TPR@1\%FPR从0.0350掉到0.0050。退化幅度不算大——频域环形结构毕竟在频率空间里，空间域的模糊通过VAE编码间接影响频域表示，不会直接摧毁水印。两组距离均值都变得更负了（模糊让整体距离增加），但相对关系还在。
+
+Gaussian Shading这边就比较惨了。Detection从0.76直接掉到0.165，Traceability从0.335掉到0.01，bit准确率从0.6910掉到0.6069。这个退化是可以预期的：高斯模糊本质上是对每个像素做局部加权平均，直接破坏了逐元素采样的统计特性。每个潜变量元素原来编码的符号信息被邻居"稀释"了，多数投票也救不回来——太多bit同时翻错了。
+
+这个结果其实挺能说明两种方案的设计取舍。Tree-Ring的频域环是一个"全局特征"——改掉几个像素不会让它消失。Gaussian Shading的水印是"逐点嵌入"的——每个元素的符号独立编码信息，局部平滑操作恰好是它的克星。
+
+图\ref{fig:comparison_chart}和\ref{fig:robustness_drop}把三种条件下的性能变化放在一起比较。
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{comparison_chart.png}
+    \caption{Tree-Ring与Gaussian Shading性能对比柱状图}
+    \label{fig:comparison_chart}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.8\textwidth]{robustness_drop.png}
+    \caption{JPEG压缩与高斯模糊攻击下各指标性能变化}
+    \label{fig:robustness_drop}
+\end{figure}
+
+\subsection{Gaussian Shading假阳性对照分析}
+
+Gaussian Shading光看TPR是不够的——一个检测器如果不管什么图都说"有水印"，那TPR=1但毫无意义。所以我们专门跑了一组对照：对同样数量的无水印图走同样的检测流程，看FPR到底是多少。
+
+\begin{table}[H]
+\centering
+\caption{Gaussian Shading检测性能汇总（含假阳性对照）}
+\label{tab:gs_full}
+\begin{tabular}{l|c|c}
+\hline
+\textbf{指标} & \textbf{Clean} & \textbf{JPEG Q=50} \\
+\hline
+TPR Detection & 0.7600 & 0.7100 \\
+FPR（无水印被误判） & 0.0000 & 0.0000 \\
+TPR Traceability & 0.3350 & 0.2500 \\
+平均比特准确率（有水印） & 0.6910 & 0.6802 \\
+平均比特准确率（无水印） & 0.498 & 0.495 \\
+\hline
+\end{tabular}
+\end{table}
+
+FPR无论在Clean还是JPEG下都是0——没有一张无水印图被误判。这验证了Gaussian Shading的设计意图：检测器面对无水印的潜变量时，看到的bit准确率是0.498和0.495，都紧贴50\%的随机猜测线，说明它确实"分不出"无水印潜变量和纯噪声。这和论文里"可证明分布保持"的说法是一致的。
+
+\subsection{视觉质量对比}
+
+图\ref{fig:samples}是同一组提示词下三类图像的对比——无水印、Tree-Ring、Gaussian Shading。肉眼完全看不出区别。
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{sample_single.png}
+    \caption{无水印（左）、Tree-Ring水印（中）、Gaussian Shading水印（右）单组对比}
+    \label{fig:samples}
+\end{figure}
+
+图\ref{fig:samples_grid}是多组样本的拼接。
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{sample_comparison.png}
+    \caption{多组水印样本对比（上中下三行对应三组不同提示词）}
+    \label{fig:samples_grid}
+\end{figure}
+
+两种方案PSNR都在15.54 dB、SSIM都在0.559左右——和水印嵌入方式无关，因为PSNR/SSIM是对比"带水印 vs 无水印"图，而两种水印的图像生成路径不同，和原始无水印图的差异都差不多。这个数值看起来偏低是因为和原图比（同一prompt两次生成天然有差异），不是和水印嵌入前的图比——水印嵌入本身对画质的影响在实际感知中是看不出来的。
+
+
+% ============================================================
+% 第4章 实验复现说明
+% ============================================================
+\section{实验复现说明}
+
+本项目代码与实验完全开源，托管于 GitHub：\url{https://github.com/Lu-Xianhui/info-security-final-watermark}。所有实验代码、结果数据和 LaTeX 报告源文件均可在线查阅与复现。
+
+\subsection{环境配置验证}
+
+运行 \texttt{smoke\_test.py} 可以验证所有依赖是否装好——会检查PyTorch、diffusers、transformers、scikit-learn、pycryptodome是否正常导入，以及Tree-Ring和Gaussian Shading的源码模块能不能加载。全部9项检查通过说明环境没问题。
+
+\subsection{模型加载与推理}
+
+用的是Stable Diffusion 1.5（\texttt{runwayml/stable-diffusion-v1-5}），fp32精度加载到RTX 5070 Ti上。生成和反演都是50步DDIM。单张512×512图生成大概3-4秒。
+
+\subsection{实验运行命令}
+
+完整实验一行命令搞定：
+\begin{verbatim}
+cd Final\comparison
+python run_experiment.py --num 200 --steps 50 --output ./results/
+\end{verbatim}
+
+实验会自动跑完模型加载、数据集准备、两种方法的水印嵌入和检测、三种攻击条件的测试，结果存成JSON和样本图。无水印对照组单独循环，不和带水印的生成流程混在一起。
+
+\subsection{实验结果文件}
+
+跑完后 \texttt{results/} 下会有：
+\begin{itemize}
+    \item \texttt{comparison\_clean.json} —— Clean条件的完整指标
+    \item \texttt{comparison\_jpeg50.json} —— JPEG Q=50下的完整指标
+    \item \texttt{comparison\_blur4.json} —— 高斯模糊下的完整指标
+    \item \texttt{comparison\_summary.json} —— 汇总
+    \item \texttt{sample\_images/} —— 水印图像样本（无水印/Tree-Ring/Gaussian Shading各若干张）
+\end{itemize}
+
+\subsection{运行效果截图}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{terminal_load.png}
+    \caption{模型加载与数据集准备阶段}
+    \label{fig:terminal_load}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{terminal_running.png}
+    \caption{GS-FPR对照组实验运行中}
+    \label{fig:terminal_running}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{terminal_done.png}
+    \caption{实验完成，输出汇总结果}
+    \label{fig:terminal_done}
+\end{figure}
+
+% ============================================================
+% 第5章 总结
+% ============================================================
+\section{总结}
+
+\subsection{方案总结}
+
+通过这次实验对比，我们觉得两种方案各有各的适用场景，不能简单说谁比谁好。
+
+Tree-Ring最大的优点是简单。FFT/IFFT是成熟的操作，实现起来几乎没有坑。频域环形结构对JPEG压缩有天然的抗性——这个从实验结果看得很清楚，JPEG后的AUC不降反升。缺点是只能做1-bit检测，没法追踪具体用户，也没有密钥保护——水印图案是全局共享的。另外SD 1.5上AUC只有0.6736，虽然能区分有水印和没水印，但离原论文在SD 2.1上的水平还有距离。
+
+Gaussian Shading的理论基础更扎实——分布保持是有数学证明的。多bit编码加上ChaCha20加密让它能做用户追踪，安全性也更好。实验里Detection率0.76、FPR为0、无水印bit准确率紧贴50\%——这些都和理论预期对得上。但它对空间域操作比较脆弱，高斯模糊后检测率掉到0.165。另外实现也更复杂——截断高斯采样、流密码加解密、多数投票都得小心处理。
+
+\subsection{应用场景建议}
+
+\begin{itemize}
+    \item 如果只是想判断"这张图是不是我们的模型生成的"（有没有水印），Tree-Ring更省事——不用管密钥管理，部署简单。
+    \item 如果需要追到"是哪个用户泄露的"（谁的水印），Gaussian Shading是目前唯一能选的路——多bit编码是它独有的。
+    \item 如果对统计分布有硬性要求（比如要证明水印真的不影响生成质量），Gaussian Shading的可证明无损性是Tree-Ring没有的理论保障。
+    \item 如果主要面对JPEG压缩场景，Tree-Ring的频域中频结构表现不错，JPEG甚至帮它提升了AUC。
+    \item 如果主要面对模糊等空间域操作，两种方案各有弱点，需要具体评估。
+\end{itemize}
+
+\subsection{未来展望}
+
+\begin{enumerate}
+    \item 把Tree-Ring的频域鲁棒性和Gaussian Shading的安全多bit编码结合起来——比如在频域多个环上嵌不同的密钥水印——应该是个值得试的方向。
+    \item 现在只测了图像，视频、音频、3D内容的水印怎么做还在起步阶段，尤其是视频帧间的时序冗余可以用来增强水印。
+    \item 专门针对水印设计的移除攻击（对抗扰动、微调擦除）对两种方案的威胁有多大，目前还没系统测过。
+    \item 中国《互联网信息服务深度合成管理规定》要求AI生成内容必须标识，水印技术怎么跟法规衔接也是个实际的问题。
+\end{enumerate}
+
+\subsection{学习心得}
+
+这次做下来，几个感受比较深的地方：
+
+Tree-Ring和Gaussian Shading解决的问题完全一样，但思路完全不同——一个用信号处理（FFT改频域），一个用概率统计（截断采样保分布）。同一个问题的两个视角，恰好展示了信息安全研究里不同技术路线的特点。
+
+实验部分最有意思的发现是Tree-Ring在JPEG之后AUC反而上升——这个结果跑出来的时候我们也有点意外。回过头想确实有道理：高频被压缩掉了，中频的环更"干净"了。实验的意义就在这里——不跑一遍，光看论文分析是想不到这种细节的。
+
+代码复现本身也花了不少功夫。环境配置、模型下载、反演步数调参——这些在论文的方法部分可能就几行字，实际做起来每一步都可能踩坑。开源代码和详细文档是推动领域进步的重要基础设施，这个体会在整个过程中不断被印证。最后，合作分工也很关键——有人写代码调环境，有人跑实验录视频，有人写报告整数据，远比自己单干效率高。
+
+总的来说，Tree-Ring和Gaussian Shading都是很优秀的方案，它们从不同方向解决了"怎么在不影响生成质量的前提下嵌水印"这个问题。在实际应用里，根据具体场景组合使用多种水印机制，可能比死磕某一种更实用。
+
+
+% ============================================================
+% 参考文献
+% ============================================================
+\begin{thebibliography}{99}
+
+\bibitem{rombach2022high}
+R. Rombach, A. Blattmann, D. Lorenz, P. Esser, and B. Ommer,
+``High-resolution image synthesis with latent diffusion models,''
+in \textit{Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)}, 2022, pp. 10684--10695.
+
+\bibitem{ramesh2022hierarchical}
+A. Ramesh, P. Dhariwal, A. Nichol, C. Chu, and M. Chen,
+``Hierarchical text-conditional image generation with CLIP latents,''
+\textit{arXiv preprint arXiv:2204.06125}, 2022.
+
+\bibitem{song2020denoising}
+J. Song, C. Meng, and S. Ermon,
+``Denoising diffusion implicit models,''
+in \textit{International Conference on Learning Representations (ICLR)}, 2021.
+
+\bibitem{wen2023tree}
+Y. Wen, J. Kirchenbauer, J. Geiping, and T. Goldstein,
+``Tree-Ring Watermarks: Fingerprints for Diffusion Images that are Invisible and Robust,''
+in \textit{Advances in Neural Information Processing Systems (NeurIPS)}, 2023.
+
+\bibitem{yang2024gaussian}
+Z. Yang, K. Zeng, K. Chen, H. Fang, W. Zhang, and N. Yu,
+``Gaussian Shading: Provable Performance-Lossless Image Watermarking for Diffusion Models,''
+in \textit{IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)}, 2024, pp. 12162--12171.
+
+\bibitem{dhariwal2021diffusion}
+P. Dhariwal and A. Nichol,
+``Diffusion models beat GANs on image synthesis,''
+in \textit{Advances in Neural Information Processing Systems (NeurIPS)}, 2021.
+
+\bibitem{ho2020denoising}
+J. Ho, A. Jain, and P. Abbeel,
+``Denoising diffusion probabilistic models,''
+in \textit{Advances in Neural Information Processing Systems (NeurIPS)}, 2020.
+
+\bibitem{cox2007digital}
+I. Cox, M. Miller, J. Bloom, J. Fridrich, and T. Kalker,
+\textit{Digital Watermarking and Steganography}, 2nd ed. Morgan Kaufmann, 2007.
+
+\end{thebibliography}
+
+\newpage
+
+% ============================================================
+% 附录：代码运行说明
+% ============================================================
+\appendix
+\section{代码运行说明}
+
+\subsection{环境配置}
+
+\begin{verbatim}
+# 创建虚拟环境（可选）
+python -m venv watermark_env
+# Windows:
+watermark_env\Scripts\activate
+# Linux/Mac:
+source watermark_env/bin/activate
+
+# 安装依赖
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+pip install diffusers transformers accelerate
+pip install datasets scikit-learn scipy tqdm pillow
+pip install pycryptodome
+\end{verbatim}
+
+\subsection{运行实验}
+
+\begin{verbatim}
+# 快速测试（10张图，10步，~5分钟）
+cd comparison/
+python run_cpu.py --num 10 --steps 10
+
+# 完整实验（200张图，50步，GPU约1-2小时）
+python run_experiment.py --num 200 --steps 50 --output ./results/
+
+# 也可以单独指定攻击或方法
+python run_comparison.py --num 50 --num_inference_steps 20 \
+    --output ./results/ --method both
+
+# 只测JPEG压缩
+python run_comparison.py --num 50 --num_inference_steps 20 \
+    --jpeg_ratio 50 --output ./results/ --method both
+\end{verbatim}
+
+\subsection{输出文件}
+
+\begin{itemize}
+    \item \texttt{comparison\_clean.json} —— 无攻击结果
+    \item \texttt{comparison\_jpeg50.json} —— JPEG压缩结果
+    \item \texttt{comparison\_blur4.json} —— 高斯模糊结果
+    \item \texttt{comparison\_summary.json} —— 汇总
+    \item \texttt{sample\_images/} —— 水印图像样本
+\end{itemize}
+
+\end{document}

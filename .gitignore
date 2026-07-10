@@ -1,0 +1,55 @@
+# LaTeX
+*.aux
+*.log
+*.out
+*.toc
+*.bbl
+*.blg
+*.synctex.gz
+*.fdb_latexmk
+*.fls
+*.xdv
+*.nav
+*.snm
+*.vrb
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environment
+venv/
+env/
+.venv/
+
+# OS
+.DS_Store
+Thumbs.db
+$null
+
+# IDE
+.vscode/
+.idea/
+
+# Generated images (keep sample_images but ignore test outputs)
+comparison/test_output/
+comparison/tmp_*.jpg
+
+# Large binary files — exclude from git to keep repo small
+*.zip
+*.pdf
+*.mov
+*.mp4
+
+# Keep compiled report PDF (for convenience)
+!report/main.pdf
+
+# Model cache (users download separately)
+models/
+*.ckpt
+*.safetensors
